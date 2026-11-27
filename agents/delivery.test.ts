@@ -36,7 +36,7 @@ test("manager owns sequential delegation and durable fresh-context repair", () =
 	assert.match(manager, /exactly one builder at a time/);
 	assert.match(manager, /Each new task gets a fresh context/);
 	assert.match(manager, /does not resume builder sessions/);
-	assert.match(manager, /current Result, Oracle findings/);
+	assert.match(manager, /current Result \(including its `Tried` and `Next` lines\), Oracle findings/);
 	assert.match(manager, /Do not implement application code yourself/);
 	assert.match(manager, /Do not start another manager/);
 	assert.match(manager, /A request for one task does not authorize the rest/);
@@ -59,6 +59,14 @@ test("manager requires independent clean review and real evidence before complet
 	assert.match(manager, /same model family as the builder, note it in the Result; it is still a valid review/);
 });
 
+test("manager verifies proof itself instead of trusting the builder's Result", () => {
+	assert.match(manager, /copy the task brief there; never overwrite it/);
+	assert.match(manager, /no unapproved deletion, skipping, or loosening of tests, and no implementation that hard-codes the tests' expected outputs or special-cases test inputs/);
+	assert.match(manager, /Repeat step 3 on the repaired change, then prepare a fresh payload/);
+	assert.match(manager, /run the regression gate and the Proof check closest to the user-visible outcome yourself/);
+	assert.match(manager, /builder's Result is a set of claims/);
+});
+
 test("builder owns one implementation and evidence, never review or pending tasks", () => {
 	assert.match(builder, /create the brief.*using `simple-tasks`/);
 	assert.match(builder, /Reuse existing briefs/);
@@ -73,4 +81,8 @@ test("builder owns one implementation and evidence, never review or pending task
 	assert.match(builder, /`Files` and `Inspect first` are navigation/);
 	assert.match(builder, /Work outside-in/);
 	assert.match(builder, /Audit the actual diff against every Goal, Done, and binding Execute item/);
+	assert.match(builder, /when the Result has no `Base` line yet, run the regression gate on the base/);
+	assert.match(builder, /A failing base is a blocker unless fixing that failure is the task or the user accepted those failures/);
+	assert.match(builder, /no unapproved deletion, skipping, or loosening of tests/);
+	assert.match(builder, /update the Result's `Tried` and `Next` lines/);
 });
