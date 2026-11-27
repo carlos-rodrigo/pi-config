@@ -85,4 +85,8 @@ test("builder owns one implementation and evidence, never review or pending task
 	assert.match(builder, /A failing base is a blocker unless fixing that failure is the task or the user accepted those failures/);
 	assert.match(builder, /no unapproved deletion, skipping, or loosening of tests/);
 	assert.match(builder, /update the Result's `Tried` and `Next` lines/);
+	assert.match(builder, /If the code contradicts the brief.*stop and report it to the manager/);
+	assert.match(builder, /a behavior-preserving preparation inside files the task already changes or adds would avoid copying it/);
+	assert.match(builder, /change no binding item/);
+	assert.match(manager, /Changes to Done, scope, or binding items need the user, and so does a new preparation task outside the approved plan/);
 });
