@@ -421,6 +421,8 @@ export function buildRunScript(params: {
 	const jobDir = shellQuote(path.dirname(params.eventLogPath));
 	return `#!/usr/bin/env bash
 set -u
+# Agents must not act on the caller's terminal session (Rex tells agents to rename it).
+for rex_var in "\${!REX_@}"; do unset "$rex_var"; done
 cd ${shellQuote(params.cwd)}
 printf '%s\\n' ${shellQuote(`pi background agent job: ${params.jobId}`)}
 printf '%s\\n' ${shellQuote(`agent: ${params.agent.name}`)}

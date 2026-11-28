@@ -127,6 +127,38 @@ test("buildRunScript launches pi in json mode with prompt and persistent logs", 
 	assert.match(script, /exit\.json/);
 });
 
+test("launched agents do not inherit the caller's Rex session variables", async (t) => {
+	const root = await mkdtemp(join(tmpdir(), "agent-job-rex-env-"));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	const bin = join(root, "bin");
+	const envPath = join(root, "child-env.txt");
+	await mkdir(bin);
+	await writeFile(join(bin, "pi"), `#!/bin/sh\nenv > ${JSON.stringify(envPath)}\n`, { mode: 0o700 });
+	const jobDir = join(root, "job");
+	await mkdir(jobDir);
+	const scriptPath = join(jobDir, "run.sh");
+	await writeFile(scriptPath, buildRunScript({
+		cwd: root,
+		jobId: "builder-1",
+		agent: testAgent,
+		promptPath: join(jobDir, "prompt.md"),
+		eventLogPath: join(jobDir, "events.jsonl"),
+		stderrPath: join(jobDir, "stderr.log"),
+		exitPath: join(jobDir, "exit.json"),
+		pidPath: join(jobDir, "pid"),
+		resultPath: join(jobDir, "result.md"),
+	}));
+
+	execFileSync("bash", [scriptPath], {
+		env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, REX_SESSION: "session:parent", REX_BLOCK: "block:parent", REX_SERVER: "unix:///tmp/rex.sock", KEEP_ME: "yes" },
+		stdio: "ignore",
+	});
+
+	const childEnv = await readFile(envPath, "utf8");
+	assert.doesNotMatch(childEnv, /^REX_/m);
+	assert.match(childEnv, /^KEEP_ME=yes$/m);
+});
+
 test("buildAgentTask makes Are You Proud validation mandatory for review jobs only", () => {
 	const reviewTask = buildAgentTask("current work", "review", "/tmp/review-context.md");
 	assert.match(reviewTask, /Run the Are You Proud validation/);
