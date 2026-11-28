@@ -377,7 +377,7 @@ class FileViewerComponent {
       const mdTheme = getMarkdownTheme();
       const md = new Markdown(this.contentLines[0]!, 0, 0, mdTheme);
       const contentWidth = innerWidth - INNER_PADDING_X * 2;
-      this.contentLines = md.render(contentWidth);
+      this.contentLines = [...md.render(contentWidth)];
     }
 
     const totalLines = this.diffMode ? this.diffDisplayLines.length : this.contentLines.length;

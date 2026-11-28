@@ -1616,7 +1616,7 @@ export default function agentJobsExtension(pi: ExtensionAPI) {
 			const abort = () => controller.abort();
 			if (signal?.aborted) abort();
 			signal?.addEventListener("abort", abort, { once: true });
-			const run = runForegroundAgents(pi, ctx, tasks, params, controller.signal, (results) => {
+			const run = runForegroundAgents(pi, ctx, tasks, { ...params, agentScope: params.agentScope as AgentScope | undefined }, controller.signal, (results) => {
 				registry.update(runId, results);
 				onUpdate?.({ content: [{ type: "text", text: foregroundText(results) }], details: { results } });
 			}, {

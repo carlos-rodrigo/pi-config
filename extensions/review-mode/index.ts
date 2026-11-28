@@ -2475,6 +2475,7 @@ export default function reviewModeExtension(pi: ExtensionAPI, options: ReviewMod
 		const pending = pendingReviewQuestion;
 		if (!pending) return;
 		if (pending.sessionId !== ctx.sessionManager.getSessionId()) return;
+		if (event.messageType === "custom") return;
 		if (event.prompt.trim() !== pending.prompt.trim()) return;
 		pendingReviewQuestion = null;
 		activeReviewQuestion = { workbenchId: pending.workbenchId, sessionId: pending.sessionId, prompt: pending.prompt };

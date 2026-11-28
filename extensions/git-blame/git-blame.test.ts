@@ -5,7 +5,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { initTheme } from "@earendil-works/pi-coding-agent";
+
 import { BlameViewerComponent, getGitBlame } from "./index.ts";
+
+// highlightCode reads Pi's global theme, which a running Pi session always initializes.
+initTheme("dark", false);
 
 const validFgTokens = new Set([
 	"accent",

@@ -842,8 +842,14 @@ test("/review-mode defaults to all local changes including untracked files", asy
 
 	const beforeAgentStart = harness.eventHandlers.get("before_agent_start");
 	assert.ok(beforeAgentStart);
+	// A run started by a custom message has no prompt and must leave the pending question alone.
+	const customRun = await beforeAgentStart(
+		{ messageType: "custom", message: { customType: "other", content: "", display: false }, systemPrompt: "BASE" },
+		{ sessionManager: { getSessionId: () => "session-1" } } as any,
+	);
+	assert.equal(customRun, undefined);
 	const injected = await beforeAgentStart(
-		{ prompt: "What changed locally?", systemPrompt: "BASE" },
+		{ messageType: "user", prompt: "What changed locally?", systemPrompt: "BASE" },
 		{ sessionManager: { getSessionId: () => "session-1" } } as any,
 	);
 	assert.match(injected.systemPrompt, /Selected scope: all 2 local changes/);

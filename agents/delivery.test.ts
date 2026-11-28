@@ -8,7 +8,7 @@ import { discoverAgents } from "../extensions/agent-jobs/agents.ts";
 const manager = readFileSync(new URL("./manager.md", import.meta.url), "utf8");
 const builder = readFileSync(new URL("./builder.md", import.meta.url), "utf8");
 
-test("delivery agents are discoverable with Anthropic primaries and OpenAI fallbacks", () => {
+test("delivery agents are discoverable and pinned to Anthropic models", () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-delivery-agents-"));
 	try {
 		const agentsDir = join(root, ".pi", "agents");
