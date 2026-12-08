@@ -6,7 +6,9 @@
   "ollama": {
     "baseUrl": "http://127.0.0.1:11435",
     "embeddingModel": "mxbai-embed-large",
-    "summaryModel": "qwen2.5-coder:14b"
+    "summaryModel": "qwen4-35b-a3b",
+    "summaryBaseUrl": "http://127.0.0.1:8098",
+    "summaryApi": "openai"
   },
   "tunnel": {
     "sshTarget": "charleshippo@otto",

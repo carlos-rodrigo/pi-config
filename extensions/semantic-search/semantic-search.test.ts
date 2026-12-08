@@ -165,11 +165,19 @@ function fakeSummaryFor(prompt: string): string {
 	return "Explains the code element's responsibility, important calls, and where it fits in the project.";
 }
 
+function fakeChatSummaryResponse(body: { messages?: { content?: string }[] }): Response {
+	return new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: fakeSummaryFor(body.messages?.[0]?.content ?? "") } }] }), {
+		status: 200,
+		headers: { "content-type": "application/json" },
+	});
+}
+
 async function withMockOllamaFetch<T>(fn: () => Promise<T>): Promise<T> {
 	const originalFetch = globalThis.fetch;
 	globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
 		const href = String(url);
 		const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string | string[]; prompt?: string };
+		if (href.endsWith("/v1/chat/completions")) return fakeChatSummaryResponse(body as { messages?: { content?: string }[] });
 		if (href.endsWith("/api/generate")) {
 			return new Response(JSON.stringify({ response: fakeSummaryFor(body.prompt ?? "") }), {
 				status: 200,
@@ -196,6 +204,7 @@ async function withMockLegacyOllamaFetch<T>(fn: (urls: string[]) => Promise<T>):
 		const href = String(url);
 		urls.push(href);
 		const body = JSON.parse(String(init?.body ?? "{}")) as { prompt?: string };
+		if (href.endsWith("/v1/chat/completions")) return fakeChatSummaryResponse(body as { messages?: { content?: string }[] });
 		if (href.endsWith("/api/generate")) {
 			return new Response(JSON.stringify({ response: fakeSummaryFor(body.prompt ?? "") }), {
 				status: 200,
@@ -517,6 +526,7 @@ test("a failed summary rebuild checkpoints completed cards and resumes from cach
 		globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
 			const href = String(url);
 			const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string | string[]; prompt?: string };
+			if (href.endsWith("/v1/chat/completions")) return fakeChatSummaryResponse(body as { messages?: { content?: string }[] });
 			if (href.endsWith("/api/generate")) {
 				resumedGenerateCalls++;
 				return new Response(JSON.stringify({ response: fakeSummaryFor(body.prompt ?? "") }), {
@@ -679,8 +689,9 @@ test("Ollama config defaults come from semantic-search config file and env can o
 		maxInputChars: 6_000,
 	});
 	assert.deepEqual(resolveOllamaSummaryConfig({}, {}), {
-		model: "qwen2.5-coder:14b",
-		baseUrl: "http://127.0.0.1:11435",
+		model: "qwen4-35b-a3b",
+		baseUrl: "http://127.0.0.1:8098",
+		api: "openai",
 		timeoutMs: 180_000,
 		maxInputChars: 10_000,
 		concurrency: 2,
@@ -693,6 +704,85 @@ test("Ollama config defaults come from semantic-search config file and env can o
 	assert.equal(resolveOllamaSummaryConfig({}, { PI_SEMANTIC_SEARCH_SUMMARIES: "false" }).enabled, false);
 	assert.equal(resolveOllamaEmbeddingConfig({}, {}, { ollama: { embeddingModel: "custom-embed" } }).model, "custom-embed");
 	assert.equal(resolveOllamaSummaryConfig({}, {}, { ollama: { summaryModel: "custom-summary", summaryConcurrency: 3 } }).concurrency, 3);
+});
+
+test("the summary server can be configured separately from embeddings, with an OpenAI-compatible API", () => {
+	const shared = resolveOllamaSummaryConfig({}, {}, { ollama: { baseUrl: "http://ollama.test" } });
+	assert.equal(shared.api, "ollama");
+	assert.equal(shared.baseUrl, "http://ollama.test");
+
+	const fromConfig = resolveOllamaSummaryConfig({}, { OLLAMA_HOST: "localhost:11434" }, {
+		ollama: { baseUrl: "http://ollama.test", summaryBaseUrl: "127.0.0.1:8098/v1/", summaryApi: "openai", summaryModel: "qwen4-35b-a3b" },
+	});
+	assert.equal(fromConfig.api, "openai");
+	assert.equal(fromConfig.baseUrl, "http://127.0.0.1:8098", "dedicated summary URL wins over OLLAMA_HOST; a trailing /v1 is dropped");
+	assert.equal(fromConfig.model, "qwen4-35b-a3b");
+	assert.equal(resolveOllamaEmbeddingConfig({}, { OLLAMA_HOST: "localhost:11434" }, { ollama: { baseUrl: "http://ollama.test", summaryBaseUrl: "http://127.0.0.1:8098" } }).baseUrl, "http://localhost:11434", "embeddings ignore the summary URL");
+
+	const fromEnv = resolveOllamaSummaryConfig({}, { PI_SEMANTIC_SEARCH_SUMMARY_BASE_URL: "http://gufo.test", PI_SEMANTIC_SEARCH_SUMMARY_API: "OpenAI" }, {
+		ollama: { summaryBaseUrl: "http://other.test", summaryApi: "ollama" },
+	});
+	assert.equal(fromEnv.baseUrl, "http://gufo.test");
+	assert.equal(fromEnv.api, "openai");
+	assert.throws(() => resolveOllamaSummaryConfig({}, { PI_SEMANTIC_SEARCH_SUMMARY_API: "bogus" }, {}), /Unsupported summary API "bogus"/);
+
+	const explicit = resolveOllamaSummaryConfig({ baseUrl: "http://ollama.test" }, {}, {
+		ollama: { summaryBaseUrl: "http://127.0.0.1:8098", summaryApi: "openai" },
+	});
+	assert.equal(explicit.baseUrl, "http://ollama.test");
+	assert.equal(explicit.api, "ollama", "an explicit URL does not inherit the API of the configured summary server");
+	assert.equal(resolveOllamaSummaryConfig({ baseUrl: "http://gufo.test", api: "openai" }, {}, {}).api, "openai");
+});
+
+test("summaries can be generated by an OpenAI-compatible chat server", async () => {
+	const dir = makeProject({
+		"src/finance/budget.ts": `export async function createBudgetBucket(circleId: string, amount: number) {
+	return db.budgetBucket.create({ data: { circleId, amount } });
+}
+`,
+	});
+	const originalFetch = globalThis.fetch;
+	const summaryRequests: { url: string; body: { model?: string; stream?: boolean; messages?: { role: string; content: string }[]; chat_template_kwargs?: unknown } }[] = [];
+	globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+		const href = String(url);
+		const body = JSON.parse(String(init?.body ?? "{}"));
+		if (href.startsWith("http://gufo.test")) {
+			summaryRequests.push({ url: href, body });
+			const content = fakeSummaryFor(body.messages?.[0]?.content ?? "");
+			return new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content } }] }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}
+		if (href.endsWith("/api/generate")) throw new Error("summaries must not use the Ollama generate endpoint");
+		const inputs = Array.isArray(body.input) ? body.input : [body.input ?? body.prompt ?? ""];
+		return new Response(JSON.stringify({ embeddings: inputs.map(fakeEmbeddingFor) }), {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		});
+	}) as typeof fetch;
+	try {
+		const index = await buildSearchIndexWithEmbeddings(dir, {
+			writeToDisk: false,
+			ollama: { model: "nomic-embed-text", baseUrl: "http://ollama.test" },
+			summary: { model: "qwen4-35b-a3b", baseUrl: "http://gufo.test", api: "openai", concurrency: 1 },
+		});
+		const card = index.cards.find((candidate) => candidate.name === "createBudgetBucket");
+
+		assert.ok(summaryRequests.length > 0, "expected chat-completions summary calls");
+		assert.ok(summaryRequests.every((request) => request.url === "http://gufo.test/v1/chat/completions"));
+		const first = summaryRequests[0].body;
+		assert.equal(first.model, "qwen4-35b-a3b");
+		assert.equal(first.stream, false);
+		assert.equal(first.messages?.[0]?.role, "user");
+		assert.match(first.messages?.[0]?.content ?? "", /You summarize code/);
+		assert.deepEqual(first.chat_template_kwargs, { enable_thinking: false });
+		assert.equal(index.summary?.failedCards, 0);
+		assert.match(card?.summary ?? "", /Creates budget buckets/i);
+	} finally {
+		globalThis.fetch = originalFetch;
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 test("configured exclude paths omit generated feature HTML and hidden directories from the semantic index", () => {
@@ -813,6 +903,7 @@ test("index command treats build as rebuild instead of an embedding model", asyn
 		const href = String(url);
 		const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string; input?: string | string[]; prompt?: string };
 		seenModels.push(body.model ?? "");
+		if (href.endsWith("/v1/chat/completions")) return fakeChatSummaryResponse(body as { messages?: { content?: string }[] });
 		if (href.endsWith("/api/generate")) {
 			return new Response(JSON.stringify({ response: fakeSummaryFor(body.prompt ?? "") }), {
 				status: 200,
@@ -837,7 +928,7 @@ test("index command treats build as rebuild instead of an embedding model", asyn
 		assert.ok(seenModels.length > 0, "expected the command to request Ollama");
 		assert.ok(!seenModels.includes("build"), "build should be parsed as a command alias, not a model");
 		assert.ok(seenModels.includes("mxbai-embed-large"));
-		assert.ok(seenModels.includes("qwen2.5-coder:14b"));
+		assert.ok(seenModels.includes("qwen4-35b-a3b"), "default summary model comes from config.json");
 
 		seenModels.length = 0;
 		await commands.get("index").handler("build --foreground --summary-model qwen2.5-coder:32b", {
@@ -1476,7 +1567,7 @@ test("extension registers semantic search tools and command entrypoints", async 
 			assert.equal(result.details.query, "vector search");
 			assert.equal(result.details.embeddingUsed, true);
 			assert.equal(result.details.index.embedding.model, "mxbai-embed-large");
-			assert.equal(result.details.index.summary.model, "qwen2.5-coder:14b");
+			assert.equal(result.details.index.summary.model, "qwen4-35b-a3b");
 			assert.equal(result.details.results.length, 1);
 		});
 	} finally {
@@ -1514,7 +1605,8 @@ test("semantic_search reports required Ollama setup instead of falling back to l
 			(error: Error) => {
 				assert.match(error.message, /requires local Ollama summaries and embeddings/i);
 				assert.match(error.message, /ollama pull mxbai-embed-large/);
-				assert.match(error.message, /ollama pull qwen2\.5-coder:14b/);
+				assert.match(error.message, /Summary server \(OpenAI-compatible\): http:\/\/127\.0\.0\.1:8098/);
+				assert.doesNotMatch(error.message, /ollama pull qwen4-35b-a3b/, "an OpenAI-compatible summary model is not pulled with ollama");
 				assert.doesNotMatch(error.message, /src\/search\/index\.ts/);
 				return true;
 			},
@@ -1555,7 +1647,7 @@ test("semantic_search returns structured ranked matches without endpoint details
 			assert.equal(data.embeddingUsed, true);
 			assert.equal(data.index.stale, false);
 			assert.equal(data.index.embedding.model, "mxbai-embed-large");
-			assert.equal(data.index.summary.model, "qwen2.5-coder:14b");
+			assert.equal(data.index.summary.model, "qwen4-35b-a3b");
 			assert.equal(data.results.length, 1);
 			assert.equal(data.results[0].path, "src/search/index.ts");
 			assert.ok(data.results[0].startLine >= 1 && data.results[0].endLine >= data.results[0].startLine);

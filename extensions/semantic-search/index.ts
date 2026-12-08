@@ -75,6 +75,10 @@ export type SemanticSearchConfig = {
 		baseUrl?: string;
 		embeddingModel?: string;
 		summaryModel?: string;
+		/** Server for summaries only (defaults to baseUrl). Use with summaryApi "openai" for llama.cpp, gufo, vLLM, etc. */
+		summaryBaseUrl?: string;
+		/** "ollama" (POST /api/generate, default) or "openai" (POST /v1/chat/completions). */
+		summaryApi?: string;
 		embeddingMaxChars?: number;
 		summaryMaxChars?: number;
 		summaryConcurrency?: number;
@@ -410,9 +414,12 @@ export type OllamaEmbeddingConfig = {
 	maxInputChars: number;
 };
 
+export type SummaryApi = "ollama" | "openai";
+
 export type OllamaSummaryConfig = {
 	model: string;
 	baseUrl: string;
+	api: SummaryApi;
 	timeoutMs: number;
 	maxInputChars: number;
 	concurrency: number;
@@ -975,14 +982,42 @@ export function resolveOllamaSummaryConfig(
 	config: SemanticSearchConfig = readSemanticSearchConfig(env),
 ): OllamaSummaryConfig {
 	const configSummaries = typeof config.ollama?.summaries === "boolean" ? config.ollama.summaries : true;
+	// The summary API follows the setting that supplied the URL: a dedicated summary server uses the
+	// configured summaryApi, while an explicit or generic Ollama URL keeps the Ollama API.
+	const envApi = stringConfigValue(env.PI_SEMANTIC_SEARCH_SUMMARY_API);
+	const envSummaryUrl = stringConfigValue(env.PI_SEMANTIC_SEARCH_SUMMARY_BASE_URL);
+	const configSummaryUrl = stringConfigValue(config.ollama?.summaryBaseUrl);
+	let rawBaseUrl: string;
+	let layerApi: string | undefined;
+	if (input.baseUrl !== undefined) {
+		rawBaseUrl = input.baseUrl;
+		layerApi = undefined;
+	} else if (envSummaryUrl) {
+		rawBaseUrl = envSummaryUrl;
+		layerApi = envApi ?? stringConfigValue(config.ollama?.summaryApi);
+	} else if (configSummaryUrl) {
+		rawBaseUrl = configSummaryUrl;
+		layerApi = envApi ?? stringConfigValue(config.ollama?.summaryApi);
+	} else {
+		rawBaseUrl = env.OLLAMA_BASE_URL ?? env.OLLAMA_HOST ?? stringConfigValue(config.ollama?.baseUrl) ?? DEFAULT_OLLAMA_BASE_URL;
+		layerApi = envApi;
+	}
+	const baseUrl = normalizeOllamaBaseUrl(rawBaseUrl).replace(/\/v1$/i, "");
 	return {
 		model: input.model ?? env.PI_SEMANTIC_SEARCH_SUMMARY_MODEL ?? stringConfigValue(config.ollama?.summaryModel) ?? DEFAULT_OLLAMA_SUMMARY_MODEL,
-		baseUrl: normalizeOllamaBaseUrl(input.baseUrl ?? env.OLLAMA_BASE_URL ?? env.OLLAMA_HOST ?? stringConfigValue(config.ollama?.baseUrl) ?? DEFAULT_OLLAMA_BASE_URL),
+		baseUrl,
+		api: parseSummaryApi(input.api ?? layerApi),
 		timeoutMs: clampInteger(input.timeoutMs ?? env.PI_SEMANTIC_SEARCH_SUMMARY_TIMEOUT_MS, DEFAULT_OLLAMA_SUMMARY_TIMEOUT_MS, 1_000, 600_000),
 		maxInputChars: clampInteger(input.maxInputChars ?? env.PI_SEMANTIC_SEARCH_SUMMARY_MAX_CHARS ?? config.ollama?.summaryMaxChars, DEFAULT_OLLAMA_SUMMARY_INPUT_MAX_CHARS, MIN_OLLAMA_SUMMARY_INPUT_CHARS, MAX_OLLAMA_SUMMARY_INPUT_CHARS),
 		concurrency: clampInteger(input.concurrency ?? env.PI_SEMANTIC_SEARCH_SUMMARY_CONCURRENCY ?? config.ollama?.summaryConcurrency, DEFAULT_OLLAMA_SUMMARY_CONCURRENCY, 1, 8),
 		enabled: input.enabled ?? (env.PI_SEMANTIC_SEARCH_SUMMARIES === undefined ? configSummaries : envFlagEnabled(env.PI_SEMANTIC_SEARCH_SUMMARIES, true)),
 	};
+}
+
+function parseSummaryApi(value: string | undefined): SummaryApi {
+	const normalized = (value ?? "ollama").trim().toLowerCase();
+	if (normalized === "ollama" || normalized === "openai") return normalized;
+	throw new Error(`Unsupported summary API "${value}"; use "ollama" or "openai".`);
 }
 
 async function fetchJsonWithTimeout(url: string, init: RequestInit, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
@@ -1228,7 +1263,32 @@ function summaryPromptForCard(card: IndexedCard, input: string): string {
 	].join("\n");
 }
 
+async function fetchOpenAiSummary(card: IndexedCard, input: string, config: OllamaSummaryConfig, signal?: AbortSignal): Promise<string> {
+	const payload = await fetchJsonWithTimeout(
+		`${config.baseUrl}/v1/chat/completions`,
+		{
+			method: "POST",
+			headers: { "content-type": "application/json", "user-agent": "pi-config-semantic-search/0.1" },
+			body: JSON.stringify({
+				model: config.model,
+				messages: [{ role: "user", content: summaryPromptForCard(card, input) }],
+				stream: false,
+				temperature: 0,
+				max_tokens: 120,
+				// Local servers (llama.cpp, gufo) honour this; keeps reasoning models from spending the token budget thinking.
+				chat_template_kwargs: { enable_thinking: false },
+			}),
+		},
+		config.timeoutMs,
+		signal,
+	);
+	const content = (payload as { choices?: { message?: { content?: unknown } }[] }).choices?.[0]?.message?.content;
+	if (typeof content !== "string" || !content.trim()) throw new Error("Summary server returned an empty chat completion.");
+	return cleanGeneratedSummary(content);
+}
+
 async function fetchOllamaSummary(card: IndexedCard, input: string, config: OllamaSummaryConfig, signal?: AbortSignal): Promise<string> {
+	if (config.api === "openai") return fetchOpenAiSummary(card, input, config, signal);
 	const payload = await fetchJsonWithTimeout(
 		`${config.baseUrl}/api/generate`,
 		{
@@ -2418,16 +2478,19 @@ function formatOllamaRequirementFailure(
 	});
 	const summaryConfig = resolveOllamaSummaryConfig({ model: options.summaryModel, baseUrl: options.ollamaUrl });
 	const cause = error instanceof Error ? error.message : String(error);
-	const setupCommands = uniqueOllamaPullCommands(embeddingConfig.model, summaryConfig.model);
+	const ollamaSummaries = summaryConfig.api === "ollama";
+	const setupCommands = uniqueOllamaPullCommands(embeddingConfig.model, ollamaSummaries ? summaryConfig.model : undefined);
 	return [
 		"Semantic search requires local Ollama summaries and embeddings; it no longer falls back to lexical search by default.",
 		`Ollama URL: ${embeddingConfig.baseUrl}`,
 		`Required embedding model: ${embeddingConfig.model}`,
 		`Required summary model: ${summaryConfig.model}`,
+		...(ollamaSummaries ? [] : [`Summary server (OpenAI-compatible): ${summaryConfig.baseUrl}`]),
 		"",
 		"Setup:",
 		"  Start Ollama locally if it is not already running (for example: ollama serve)",
 		...setupCommands.map((command) => `  ${command}`),
+		...(ollamaSummaries ? [] : [`  Start the summary server at ${summaryConfig.baseUrl} serving model ${summaryConfig.model}`]),
 		"  /index rebuild",
 		"",
 		"Remote machine option over SSH tunnel:",
@@ -3239,7 +3302,7 @@ function formatOllamaTunnelInstructions(config: OllamaTunnelConfig): string {
 		"Remote setup if needed:",
 		"  ollama serve",
 		`  ollama pull ${configuredDefaultEmbeddingModel()}`,
-		`  ollama pull ${configuredDefaultSummaryModel()}`,
+		...(resolveOllamaSummaryConfig().api === "ollama" ? [`  ollama pull ${configuredDefaultSummaryModel()}`] : []),
 		"",
 		"Then rebuild:",
 		"  /index rebuild",

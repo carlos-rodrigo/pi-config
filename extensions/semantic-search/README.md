@@ -105,7 +105,9 @@ Config file shape:
   ],
   "ollama": {
     "embeddingModel": "mxbai-embed-large",
-    "summaryModel": "qwen2.5-coder:14b"
+    "summaryModel": "qwen4-35b-a3b",
+    "summaryBaseUrl": "http://127.0.0.1:8098",
+    "summaryApi": "openai"
   },
   "tunnel": {
     "sshTarget": "charleshippo@otto",
@@ -125,6 +127,8 @@ Configuration:
 - `OLLAMA_HOST` or `OLLAMA_BASE_URL` — overrides the configured Ollama URL; fallback is `http://127.0.0.1:11434`
 - `OLLAMA_EMBED_MODEL` or `PI_SEMANTIC_SEARCH_EMBED_MODEL` — overrides the configured embedding model
 - `PI_SEMANTIC_SEARCH_SUMMARY_MODEL` — overrides the configured generation model for semantic-card summaries
+- `ollama.summaryBaseUrl` / `PI_SEMANTIC_SEARCH_SUMMARY_BASE_URL` — server for summaries only; defaults to the Ollama URL used for embeddings. A trailing `/v1` is ignored
+- `ollama.summaryApi` / `PI_SEMANTIC_SEARCH_SUMMARY_API` — `ollama` (default, `POST /api/generate`) or `openai` (`POST /v1/chat/completions`, for llama.cpp, gufo, vLLM and similar servers; thinking is disabled via `chat_template_kwargs`)
 - `PI_SEMANTIC_SEARCH_SUMMARIES=false` — disables default summary generation and now causes the required default path to fail; prefer explicit lexical/debug commands when you intentionally want lower-quality local summaries
 - `PI_SEMANTIC_SEARCH_SUMMARY_CONCURRENCY` — parallel summary requests, defaults to `2`
 - `PI_OLLAMA_SSH_HOST` — override the configured SSH target for `/ollama-tunnel`
