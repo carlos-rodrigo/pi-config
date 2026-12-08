@@ -105,7 +105,7 @@ Config file shape:
   ],
   "ollama": {
     "embeddingModel": "mxbai-embed-large",
-    "summaryModel": "qwen4-35b-a3b",
+    "summaryModel": "qwen4-35b-a3b-q4",
     "summaryBaseUrl": "http://127.0.0.1:8098",
     "summaryApi": "openai"
   },
@@ -128,6 +128,7 @@ Configuration:
 - `OLLAMA_EMBED_MODEL` or `PI_SEMANTIC_SEARCH_EMBED_MODEL` — overrides the configured embedding model
 - `PI_SEMANTIC_SEARCH_SUMMARY_MODEL` — overrides the configured generation model for semantic-card summaries
 - `ollama.summaryBaseUrl` / `PI_SEMANTIC_SEARCH_SUMMARY_BASE_URL` — server for summaries only; defaults to the Ollama URL used for embeddings. A trailing `/v1` is ignored
+- The repo default sends summaries to Qwen4-35B-A3B UD-Q4_K_XL on a local gufo server (`127.0.0.1:8098`), addressed by its quant-specific name `qwen4-35b-a3b-q4`. Q4 gave the same summary quality as Q6 in local tests and reads prompts about 20% faster; pinning the quant also keeps the summary cache from mixing output from different quants. When another quant is running, summary requests fail with 404 until Q4 is started again (`qwen4 q4`)
 - `ollama.summaryApi` / `PI_SEMANTIC_SEARCH_SUMMARY_API` — `ollama` (default, `POST /api/generate`) or `openai` (`POST /v1/chat/completions`, for llama.cpp, gufo, vLLM and similar servers; thinking is disabled via `chat_template_kwargs`)
 - `PI_SEMANTIC_SEARCH_SUMMARIES=false` — disables default summary generation and now causes the required default path to fail; prefer explicit lexical/debug commands when you intentionally want lower-quality local summaries
 - `PI_SEMANTIC_SEARCH_SUMMARY_CONCURRENCY` — parallel summary requests, defaults to `2`

@@ -689,7 +689,7 @@ test("Ollama config defaults come from semantic-search config file and env can o
 		maxInputChars: 6_000,
 	});
 	assert.deepEqual(resolveOllamaSummaryConfig({}, {}), {
-		model: "qwen4-35b-a3b",
+		model: "qwen4-35b-a3b-q4",
 		baseUrl: "http://127.0.0.1:8098",
 		api: "openai",
 		timeoutMs: 180_000,
@@ -928,7 +928,7 @@ test("index command treats build as rebuild instead of an embedding model", asyn
 		assert.ok(seenModels.length > 0, "expected the command to request Ollama");
 		assert.ok(!seenModels.includes("build"), "build should be parsed as a command alias, not a model");
 		assert.ok(seenModels.includes("mxbai-embed-large"));
-		assert.ok(seenModels.includes("qwen4-35b-a3b"), "default summary model comes from config.json");
+		assert.ok(seenModels.includes("qwen4-35b-a3b-q4"), "default summary model comes from config.json");
 
 		seenModels.length = 0;
 		await commands.get("index").handler("build --foreground --summary-model qwen2.5-coder:32b", {
@@ -1567,7 +1567,7 @@ test("extension registers semantic search tools and command entrypoints", async 
 			assert.equal(result.details.query, "vector search");
 			assert.equal(result.details.embeddingUsed, true);
 			assert.equal(result.details.index.embedding.model, "mxbai-embed-large");
-			assert.equal(result.details.index.summary.model, "qwen4-35b-a3b");
+			assert.equal(result.details.index.summary.model, "qwen4-35b-a3b-q4");
 			assert.equal(result.details.results.length, 1);
 		});
 	} finally {
@@ -1606,7 +1606,7 @@ test("semantic_search reports required Ollama setup instead of falling back to l
 				assert.match(error.message, /requires local Ollama summaries and embeddings/i);
 				assert.match(error.message, /ollama pull mxbai-embed-large/);
 				assert.match(error.message, /Summary server \(OpenAI-compatible\): http:\/\/127\.0\.0\.1:8098/);
-				assert.doesNotMatch(error.message, /ollama pull qwen4-35b-a3b/, "an OpenAI-compatible summary model is not pulled with ollama");
+				assert.doesNotMatch(error.message, /ollama pull qwen4-35b-a3b-q4/, "an OpenAI-compatible summary model is not pulled with ollama");
 				assert.doesNotMatch(error.message, /src\/search\/index\.ts/);
 				return true;
 			},
@@ -1647,7 +1647,7 @@ test("semantic_search returns structured ranked matches without endpoint details
 			assert.equal(data.embeddingUsed, true);
 			assert.equal(data.index.stale, false);
 			assert.equal(data.index.embedding.model, "mxbai-embed-large");
-			assert.equal(data.index.summary.model, "qwen4-35b-a3b");
+			assert.equal(data.index.summary.model, "qwen4-35b-a3b-q4");
 			assert.equal(data.results.length, 1);
 			assert.equal(data.results[0].path, "src/search/index.ts");
 			assert.ok(data.results[0].startLine >= 1 && data.results[0].endLine >= data.results[0].startLine);

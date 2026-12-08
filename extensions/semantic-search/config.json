@@ -6,7 +6,7 @@
   "ollama": {
     "baseUrl": "http://127.0.0.1:11435",
     "embeddingModel": "mxbai-embed-large",
-    "summaryModel": "qwen4-35b-a3b",
+    "summaryModel": "qwen4-35b-a3b-q4",
     "summaryBaseUrl": "http://127.0.0.1:8098",
     "summaryApi": "openai"
   },
