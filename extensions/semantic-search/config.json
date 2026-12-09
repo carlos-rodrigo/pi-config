@@ -15,6 +15,8 @@
     "localHost": "127.0.0.1",
     "localPort": 11435,
     "remoteHost": "127.0.0.1",
-    "remotePort": 11434
+    "remotePort": 11434,
+    "summaryLocalPort": 8098,
+    "summaryRemotePort": 8098
   }
 }

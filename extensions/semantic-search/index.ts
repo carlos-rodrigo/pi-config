@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { hostname as osHostname } from "node:os";
 import {
 	closeSync,
 	copyFileSync,
@@ -90,6 +91,11 @@ export type SemanticSearchConfig = {
 		localPort?: number;
 		remoteHost?: string;
 		remotePort?: number;
+		/** Second forward for the summary server (e.g. gufo on 8098); used by automatic endpoint routing. */
+		summaryLocalPort?: number;
+		summaryRemotePort?: number;
+		/** Automatic endpoint routing (default true): direct on the tunnel host, auto-started SSH tunnel elsewhere. */
+		auto?: boolean;
 	};
 };
 
@@ -1020,7 +1026,120 @@ function parseSummaryApi(value: string | undefined): SummaryApi {
 	throw new Error(`Unsupported summary API "${value}"; use "ollama" or "openai".`);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Automatic endpoint routing.
+//
+// The config names tunnel-local URLs (e.g. 127.0.0.1:11435 for Ollama, 127.0.0.1:8098 for the summary
+// server) so one config works on every machine:
+//   - on the tunnel target itself (hostname matches tunnel.sshTarget) requests go straight to the
+//     forwarded remote ports, no tunnel needed;
+//   - on other machines, a refused connection to a forwarded port starts that SSH forward once and the
+//     request is retried.
+// Disable with PI_SEMANTIC_SEARCH_ROUTING=off or tunnel.auto=false.
+// ---------------------------------------------------------------------------------------------
+
+type EndpointRoutingDeps = {
+	env?: Record<string, string | undefined>;
+	config?: SemanticSearchConfig;
+	hostName?: () => string;
+	startTunnel?: OllamaTunnelStarter;
+};
+
+let endpointRoutingDeps: EndpointRoutingDeps = {};
+const autoTunnelAttempts = new Map<string, { at: number; promise: Promise<OllamaTunnelStartResult> }>();
+const AUTO_TUNNEL_RETRY_AFTER_MS = 60_000;
+
+/** Test hook: inject environment, config, hostname and tunnel starter for endpoint routing. */
+export function setEndpointRoutingDepsForTests(deps: EndpointRoutingDeps = {}): void {
+	endpointRoutingDeps = deps;
+	autoTunnelAttempts.clear();
+}
+
+function routingEnv(): Record<string, string | undefined> {
+	return endpointRoutingDeps.env ?? process.env;
+}
+
+function tunnelForwards(env: Record<string, string | undefined>, config: SemanticSearchConfig): OllamaTunnelConfig[] {
+	const main = parseOllamaTunnelCommandArgs("", env, config);
+	if (main.error || !main.sshTarget.trim()) return [];
+	const base = { sshTarget: main.sshTarget, localHost: main.localHost, remoteHost: main.remoteHost };
+	const forwards: OllamaTunnelConfig[] = [{ ...base, localPort: main.localPort, remotePort: main.remotePort }];
+	const summaryLocal = parsePort(config.tunnel?.summaryLocalPort, 0, "Summary local port");
+	const summaryRemote = parsePort(config.tunnel?.summaryRemotePort ?? config.tunnel?.summaryLocalPort, 0, "Summary remote port");
+	if (!summaryLocal.error && !summaryRemote.error && summaryLocal.value > 0 && summaryRemote.value > 0) {
+		forwards.push({ ...base, localPort: summaryLocal.value, remotePort: summaryRemote.value });
+	}
+	return forwards;
+}
+
+function shortHostName(value: string): string {
+	return value.trim().toLowerCase().replace(/^\[|\]$/g, "").split(".")[0] ?? "";
+}
+
+export function isTunnelTargetHost(sshTarget: string, hostName: string): boolean {
+	const host = sshTarget.trim().replace(/^.*@/, "").replace(/:\d+$/, "");
+	if (!host) return false;
+	if (isLoopbackHost(host)) return true;
+	return shortHostName(host) === shortHostName(hostName);
+}
+
+type RoutedUrl = { url: string; forward?: OllamaTunnelConfig };
+
+export function routeEndpointUrl(url: string, env: Record<string, string | undefined> = routingEnv(), config: SemanticSearchConfig = endpointRoutingDeps.config ?? readSemanticSearchConfig(env)): RoutedUrl {
+	if ((env.PI_SEMANTIC_SEARCH_ROUTING ?? "").trim().toLowerCase() === "off" || config.tunnel?.auto === false) return { url };
+	let parsed: URL;
+	try {
+		parsed = new URL(url);
+	} catch {
+		return { url };
+	}
+	const forward = tunnelForwards(env, config).find(
+		(candidate) => isLoopbackHost(parsed.hostname) && Number(parsed.port) === candidate.localPort,
+	);
+	if (!forward) return { url };
+	const hostName = (endpointRoutingDeps.hostName ?? osHostname)();
+	if (isTunnelTargetHost(forward.sshTarget, hostName)) {
+		parsed.hostname = forward.remoteHost;
+		parsed.port = String(forward.remotePort);
+		return { url: parsed.toString() };
+	}
+	return { url, forward };
+}
+
+function isConnectionRefused(error: unknown): boolean {
+	const cause = (error as { cause?: { code?: string; message?: string } })?.cause;
+	const text = `${cause?.code ?? ""} ${cause?.message ?? ""} ${error instanceof Error ? error.message : String(error)}`;
+	return /ECONNREFUSED/.test(text);
+}
+
+async function ensureAutoTunnel(forward: OllamaTunnelConfig): Promise<OllamaTunnelStartResult> {
+	const key = `${forward.sshTarget}|${forward.localHost}:${forward.localPort}`;
+	const previous = autoTunnelAttempts.get(key);
+	if (previous && Date.now() - previous.at < AUTO_TUNNEL_RETRY_AFTER_MS) return previous.promise;
+	const start = endpointRoutingDeps.startTunnel ?? startOllamaTunnel;
+	const promise = Promise.resolve().then(() => start(forward));
+	autoTunnelAttempts.set(key, { at: Date.now(), promise });
+	return promise;
+}
+
 async function fetchJsonWithTimeout(url: string, init: RequestInit, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
+	const routed = routeEndpointUrl(url);
+	try {
+		return await fetchJsonOnce(routed.url, init, timeoutMs, signal);
+	} catch (error) {
+		if (!routed.forward || !isConnectionRefused(error)) throw error;
+		const tunnel = await ensureAutoTunnel(routed.forward);
+		if (!tunnel.ok) {
+			throw new Error(
+				`Could not reach ${url}, and starting the SSH tunnel to ${routed.forward.sshTarget} for port ${routed.forward.localPort} failed: ${tunnel.error ?? "unknown error"}. ` +
+					`Check that 'ssh ${routed.forward.sshTarget}' works without a password prompt (for example: ssh-add).`,
+			);
+		}
+		return await fetchJsonOnce(routed.url, init, timeoutMs, signal);
+	}
+}
+
+async function fetchJsonOnce(url: string, init: RequestInit, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
 	const controller = new AbortController();
 	let timedOut = false;
 	const timeout = setTimeout(() => {

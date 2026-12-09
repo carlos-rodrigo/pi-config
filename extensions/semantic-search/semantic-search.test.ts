@@ -16,16 +16,23 @@ import semanticSearchExtension, {
 	formatRepoMap,
 	formatSearchResults,
 	getIndexStatus,
+	isTunnelTargetHost,
 	loadSearchIndex,
 	parseIndexCommandArgs,
 	parseOllamaTunnelCommandArgs,
 	parseSearchIndexJson,
 	resolveOllamaEmbeddingConfig,
 	resolveOllamaSummaryConfig,
+	routeEndpointUrl,
 	searchIndex,
 	searchIndexWithEmbeddings,
 	serializeSearchIndexForJson,
+	setEndpointRoutingDepsForTests,
 } from "./index.ts";
+
+// Automatic endpoint routing depends on this machine's hostname and may start SSH tunnels; keep it off for
+// every test except the ones below that enable it explicitly with injected hostname and tunnel starter.
+process.env.PI_SEMANTIC_SEARCH_ROUTING = "off";
 
 function makeProject(files: Record<string, string>): string {
 	const dir = mkdtempSync(join(tmpdir(), "pi-semantic-search-test-"));
@@ -1779,3 +1786,144 @@ test("index_rebuild_status returns structured rebuild state without process ids"
 	}
 });
 
+
+const routingConfig = {
+	tunnel: { sshTarget: "charleshippo@otto", localHost: "127.0.0.1", localPort: 11435, remoteHost: "127.0.0.1", remotePort: 11434, summaryLocalPort: 8098, summaryRemotePort: 8098 },
+};
+
+test("the tunnel target host is recognised from the SSH target", () => {
+	assert.equal(isTunnelTargetHost("charleshippo@otto", "otto"), true);
+	assert.equal(isTunnelTargetHost("charleshippo@otto", "OTTO.local"), true);
+	assert.equal(isTunnelTargetHost("otto.lan", "otto"), true);
+	assert.equal(isTunnelTargetHost("charleshippo@otto", "laptop"), false);
+	assert.equal(isTunnelTargetHost("user@localhost", "laptop"), true);
+	assert.equal(isTunnelTargetHost("", "otto"), false);
+});
+
+test("on the tunnel host, tunnel URLs route straight to the local services", () => {
+	setEndpointRoutingDepsForTests({ hostName: () => "otto" });
+	try {
+		assert.equal(routeEndpointUrl("http://127.0.0.1:11435/api/embed", {}, routingConfig).url, "http://127.0.0.1:11434/api/embed");
+		assert.equal(routeEndpointUrl("http://localhost:8098/v1/chat/completions", {}, routingConfig).url, "http://127.0.0.1:8098/v1/chat/completions");
+		assert.equal(routeEndpointUrl("http://127.0.0.1:11435/api/embed", {}, routingConfig).forward, undefined, "no tunnel needed on the host");
+		assert.equal(routeEndpointUrl("http://ollama.test/api/embed", {}, routingConfig).url, "http://ollama.test/api/embed", "other URLs untouched");
+		assert.equal(routeEndpointUrl("http://127.0.0.1:9999/x", {}, routingConfig).url, "http://127.0.0.1:9999/x", "unforwarded ports untouched");
+		assert.equal(routeEndpointUrl("http://127.0.0.1:11435/api/embed", { PI_SEMANTIC_SEARCH_ROUTING: "off" }, routingConfig).url, "http://127.0.0.1:11435/api/embed");
+		assert.equal(routeEndpointUrl("http://127.0.0.1:11435/api/embed", {}, { tunnel: { ...routingConfig.tunnel, auto: false } }).url, "http://127.0.0.1:11435/api/embed");
+	} finally {
+		setEndpointRoutingDepsForTests();
+	}
+});
+
+test("on another machine, tunnel URLs keep their port and carry the forward to start", () => {
+	setEndpointRoutingDepsForTests({ hostName: () => "laptop" });
+	try {
+		const routed = routeEndpointUrl("http://127.0.0.1:8098/v1/chat/completions", {}, routingConfig);
+		assert.equal(routed.url, "http://127.0.0.1:8098/v1/chat/completions");
+		assert.deepEqual(
+			{ local: routed.forward?.localPort, remote: routed.forward?.remotePort, target: routed.forward?.sshTarget },
+			{ local: 8098, remote: 8098, target: "charleshippo@otto" },
+		);
+	} finally {
+		setEndpointRoutingDepsForTests();
+	}
+});
+
+function refused(): never {
+	throw new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1"), { code: "ECONNREFUSED" }) });
+}
+
+test("a client starts each SSH forward once on a refused connection and retries transparently", async () => {
+	const dir = makeProject({ "src/finance/budget.ts": "export function createBudgetBucket() { return 1; }\n" });
+	const started = new Set<number>();
+	const starts: number[] = [];
+	setEndpointRoutingDepsForTests({
+		env: {},
+		config: routingConfig,
+		hostName: () => "laptop",
+		startTunnel(config) {
+			starts.push(config.localPort);
+			started.add(config.localPort);
+			return { ok: true, command: "ssh ...", ollamaUrl: `http://${config.localHost}:${config.localPort}` };
+		},
+	});
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+		const href = new URL(String(url));
+		if (!started.has(Number(href.port))) refused();
+		const body = JSON.parse(String(init?.body ?? "{}"));
+		if (href.port === "8098") return fakeChatSummaryResponse(body);
+		const inputs = Array.isArray(body.input) ? body.input : [body.input ?? ""];
+		return new Response(JSON.stringify({ embeddings: inputs.map(fakeEmbeddingFor) }), { status: 200, headers: { "content-type": "application/json" } });
+	}) as typeof fetch;
+	try {
+		const index = await buildSearchIndexWithEmbeddings(dir, {
+			writeToDisk: false,
+			ollama: { model: "mxbai-embed-large", baseUrl: "http://127.0.0.1:11435" },
+			summary: { model: "qwen4-35b-a3b-q4", baseUrl: "http://127.0.0.1:8098", api: "openai", concurrency: 2 },
+		});
+		assert.equal(index.summary?.failedCards, 0);
+		assert.ok((index.embedding?.embeddedCards ?? 0) > 0);
+		assert.deepEqual([...starts].sort((a, b) => a - b), [8098, 11435], "each forward is started exactly once");
+	} finally {
+		globalThis.fetch = originalFetch;
+		setEndpointRoutingDepsForTests();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a failed automatic tunnel explains how to fix SSH access", async () => {
+	const dir = makeProject({ "src/a.ts": "export function a() { return 1; }\n" });
+	setEndpointRoutingDepsForTests({
+		env: {},
+		config: routingConfig,
+		hostName: () => "laptop",
+		startTunnel: (config) => ({ ok: false, command: "ssh ...", ollamaUrl: `http://${config.localHost}:${config.localPort}`, error: "Permission denied (publickey)." }),
+	});
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = (async () => refused()) as typeof fetch;
+	try {
+		await assert.rejects(
+			buildSearchIndexWithEmbeddings(dir, {
+				writeToDisk: false,
+				ollama: { model: "mxbai-embed-large", baseUrl: "http://127.0.0.1:11435" },
+				summary: false,
+			}),
+			/SSH tunnel to charleshippo@otto for port 11435 failed: Permission denied \(publickey\)\..*ssh-add/s,
+		);
+	} finally {
+		globalThis.fetch = originalFetch;
+		setEndpointRoutingDepsForTests();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("on the tunnel host, requests reach the local services without any tunnel", async () => {
+	const dir = makeProject({ "src/a.ts": "export function a() { return 1; }\n" });
+	const urls: string[] = [];
+	let starts = 0;
+	setEndpointRoutingDepsForTests({ env: {}, config: routingConfig, hostName: () => "otto", startTunnel: (config) => { starts++; return { ok: true, command: "", ollamaUrl: "" }; } });
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+		urls.push(String(url));
+		const body = JSON.parse(String(init?.body ?? "{}"));
+		if (String(url).includes(":8098/")) return fakeChatSummaryResponse(body);
+		const inputs = Array.isArray(body.input) ? body.input : [body.input ?? ""];
+		return new Response(JSON.stringify({ embeddings: inputs.map(fakeEmbeddingFor) }), { status: 200, headers: { "content-type": "application/json" } });
+	}) as typeof fetch;
+	try {
+		await buildSearchIndexWithEmbeddings(dir, {
+			writeToDisk: false,
+			ollama: { model: "mxbai-embed-large", baseUrl: "http://127.0.0.1:11435" },
+			summary: { model: "qwen4-35b-a3b-q4", baseUrl: "http://127.0.0.1:8098", api: "openai", concurrency: 1 },
+		});
+		assert.equal(starts, 0);
+		assert.ok(urls.some((u) => u.startsWith("http://127.0.0.1:11434/")), "embeddings go to local Ollama");
+		assert.ok(urls.every((u) => !u.includes(":11435")), "the unused tunnel port is never called");
+		assert.ok(urls.some((u) => u.startsWith("http://127.0.0.1:8098/v1/chat/completions")));
+	} finally {
+		globalThis.fetch = originalFetch;
+		setEndpointRoutingDepsForTests();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

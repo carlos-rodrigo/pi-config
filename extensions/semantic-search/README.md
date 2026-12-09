@@ -114,7 +114,9 @@ Config file shape:
     "localHost": "127.0.0.1",
     "localPort": 11434,
     "remoteHost": "127.0.0.1",
-    "remotePort": 11434
+    "remotePort": 11434,
+    "summaryLocalPort": 8098,
+    "summaryRemotePort": 8098
   }
 }
 ```
@@ -132,6 +134,7 @@ Configuration:
 - `ollama.summaryApi` / `PI_SEMANTIC_SEARCH_SUMMARY_API` — `ollama` (default, `POST /api/generate`) or `openai` (`POST /v1/chat/completions`, for llama.cpp, gufo, vLLM and similar servers; thinking is disabled via `chat_template_kwargs`)
 - `PI_SEMANTIC_SEARCH_SUMMARIES=false` — disables default summary generation and now causes the required default path to fail; prefer explicit lexical/debug commands when you intentionally want lower-quality local summaries
 - `PI_SEMANTIC_SEARCH_SUMMARY_CONCURRENCY` — parallel summary requests, defaults to `2`
+- Automatic endpoint routing (one config for every machine): requests to a forwarded tunnel port (`tunnel.localPort` for Ollama, `tunnel.summaryLocalPort` for the summary server) go straight to the local services when this machine is the tunnel target (its hostname matches `tunnel.sshTarget`), so `otto` uses `127.0.0.1:11434` and `127.0.0.1:8098` directly. On any other machine, a refused connection to a forwarded port starts that SSH forward once (`ssh -f -N -L ...`, key-based, no prompts) and the request is retried; a failed start is retried after 60 s. Requires an SSH server on the target and non-interactive SSH access (for example `ssh-add`). Disable with `PI_SEMANTIC_SEARCH_ROUTING=off` or `"tunnel": { "auto": false }`
 - `PI_OLLAMA_SSH_HOST` — override the configured SSH target for `/ollama-tunnel`
 - `PI_OLLAMA_TUNNEL_LOCAL_PORT` / `PI_OLLAMA_TUNNEL_REMOTE_PORT` — override configured tunnel ports
 - `PI_SEMANTIC_SEARCH_AUTO_REBUILD=false` — disable the automatic background rebuild after successful `write`/`edit` tool changes leave the index stale
